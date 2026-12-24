@@ -22,6 +22,8 @@ Candidates for the same episode/movie are ranked the same way Sonarr/Radarr rank
 
 So a 2160p release at CF 200 beats a 1080p release at CF 5000 if your profile ranks 2160p higher. The log says which of the four decided each case. If a quality profile can't be read, quality is treated as equal and CF score decides. That's logged; it never guesses.
 
+**Season packs** are judged as a whole: a pack only loses if it isn't the best option for any episode it covers. If a better release exists for just some of its episodes, both are kept.
+
 ## What happens to the loser
 
 | Situation | Action |
@@ -30,6 +32,7 @@ So a 2160p release at CF 200 beats a 1080p release at CF 5000 if your profile ra
 | Loser is past that point | ⏸️ **Paused**: tagged `paused-by-supersede`, moved to the bottom of qBittorrent's queue, left in Arr's queue |
 | A paused loser, once nothing on any of your qBittorrent clients is actively downloading | ▶️ **Resumed**: cleared from Arr's queue, moved to its Post-Import Category (verified, and set directly if Arr didn't), and kept at the bottom of the queue until it finishes |
 | A resumed loser, when something else starts downloading before it's done | ⏸️ **Re-paused**: paused again, and resumed again once everything else is done. This can repeat as many times as needed |
+| Loser has already finished downloading | Never paused, keeps seeding. Cleared from Arr's queue and moved to its Post-Import Category once nothing is downloading |
 | Loser's tracker is in `excluded_trackers` | Left completely alone |
 
 The pause always happens *before* progress is measured, so the number the decision is based on can't keep climbing.
