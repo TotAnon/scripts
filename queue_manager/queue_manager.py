@@ -1078,19 +1078,17 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
         if not download_id:
             continue
 
+        # Not matched to an episode/movie by Arr: there's no way to tell what
+        # it competes with, so it's never ranked.
         target_id = item.get(media_key)
-        if not target_id and media_key == "episodeId":
-            target_id = item.get("seriesId")
         if not target_id:
             continue
 
         grouped.setdefault(target_id, []).append(item)
 
-    hash_to_queue_item = {
-        i.get("downloadId", "").lower(): i
-        for items in grouped.values() for i in items
-        if i.get("downloadId")
-    }
+    # From the whole queue, so an already-tracked download that Arr no longer
+    # matches to anything can still have its queue entry cleared.
+    hash_to_queue_item = {download_hash(i): i for i in queue if download_hash(i)}
 
     already_tracked_hashes = {meta.get("hash", k) for k, meta in tracked_state.items() if meta.get("service") == app_label}
     # Keys created by the detection loop below, during this very call -

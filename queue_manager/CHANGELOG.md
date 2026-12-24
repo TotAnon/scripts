@@ -28,6 +28,9 @@ config keys in `queue_manager.yml` for the source repo/branch, and the
   post-import category once nothing is downloading.
 - The same download listed twice for one episode no longer competes with
   itself.
+- **Downloads Sonarr can't match to an episode are left alone.** They used
+  to be grouped by show, so two different unmatched episodes of the same
+  show could compete and one be paused or purged.
 
 ## [1.7.0] - 2026-11-05
 

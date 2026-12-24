@@ -24,6 +24,8 @@ So a 2160p release at CF 200 beats a 1080p release at CF 5000 if your profile ra
 
 **Season packs** are judged as a whole: a pack only loses if it isn't the best option for any episode it covers. If a better release exists for just some of its episodes, both are kept.
 
+Downloads Sonarr/Radarr can't match to an episode or movie are never ranked, so they're left alone.
+
 ## What happens to the loser
 
 | Situation | Action |
