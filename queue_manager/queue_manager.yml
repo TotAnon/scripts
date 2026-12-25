@@ -74,6 +74,11 @@ settings:
   # sending a Discord error alert. Resets whenever qBit responds again.
   resume_max_attempts_before_alert: 60
 
+  # Log a finished download that Radarr/Sonarr still hasn't imported after
+  # this many minutes, with the reason it gives. Log only: nothing is changed
+  # and nothing is sent to Discord. 0 turns it off.
+  stuck_import_minutes: 60
+
 # ── Discord ───────────────────────────────────────────────────────────────
 discord:
   webhook_url: ""   # leave blank to disable

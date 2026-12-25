@@ -100,6 +100,7 @@ The other settings are explained in the yml itself. The ones you're most likely 
 | `purge_progress_threshold` | `0.10` | Losers below this fraction are purged; above it they're paused |
 | `enable_purge` | `true` | `false` = never delete anything, always pause |
 | `tracker_overrides` | none | Per-tracker minimum in MB instead of a percentage (for trackers that require a fixed amount downloaded) |
+| `stuck_import_minutes` | `60` | How long a finished download can go un-imported before it's logged. `0` turns it off |
 | `excluded_trackers` | none | Trackers whose torrents are never touched |
 
 ### 4. Add it to User Scripts
@@ -124,6 +125,7 @@ If the changelog says `queue_manager.sh` itself changed, paste the new version i
 ## Logs and troubleshooting
 
 - **Log:** `arr_qui_watcher.log` in your `state_dir` (rotated at 10 MB, 5 backups). Every decision is logged with the qualities, CF scores, progress, and which factor decided it.
+- **Stuck imports:** `stuck_imports.log` in `state_dir` lists finished downloads that weren't imported within `stuck_import_minutes`, the reason Sonarr/Radarr gave, and how each one ended. It's only a log; nothing is changed or sent to Discord.
 - **State:** `paused_superseded.json` in `state_dir` holds the torrents currently being tracked. Delete it to make the script forget everything it's paused (they stay paused in qBittorrent until you resume them).
 - **A paused torrent never resumes:** it waits until nothing on any of your qBittorrent clients is actively downloading (other losers the script is finishing don't count). If you always have something downloading (e.g. autobrr racing), it'll keep waiting.
 - **A loser keeps pausing and resuming:** that's expected when downloads come and go. It pauses whenever something else is downloading and picks up where it left off once things are quiet.

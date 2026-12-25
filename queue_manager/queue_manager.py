@@ -64,7 +64,7 @@ from urllib.parse import urlparse
 import requests
 import yaml
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config defaults
@@ -83,6 +83,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "excluded_trackers": [],
         "tracker_overrides": [],  # [{name: str, min_mb: float}, ...]
         "resume_max_attempts_before_alert": 50,
+        "stuck_import_minutes": 60,  # 0 disables the stuck import log
     },
     "discord": {
         "webhook_url": "",
@@ -122,6 +123,8 @@ SCRIPT_DIR: Path
 LOG_FILE: Path
 STATE_FILE: Path
 LOCK_FILE: Path
+STUCK_STATE_FILE: Path
+STUCK_LOG_FILE: Path
 
 # Populated from config in main() before any of these are read elsewhere;
 # actual defaults live only in DEFAULT_CONFIG above, not duplicated here.
@@ -680,8 +683,10 @@ def any_active_download(proxy_clients: List["QBitProxyClient"], ignore_hashes: O
 # Arr API
 # ─────────────────────────────────────────────────────────────────────────────
 
-def get_arr_queue(base_url: str, api_key: str, app_type: str, page_size: int = 250) -> List[Dict[str, Any]]:
-    """Fetches the ENTIRE queue, page by page. Only reading the first page
+def get_arr_queue(base_url: str, api_key: str, app_type: str, page_size: int = 250) -> Tuple[List[Dict[str, Any]], bool]:
+    """Returns (records, complete); complete is False if any page failed.
+
+    Fetches the ENTIRE queue, page by page. Only reading the first page
     meant a paused loser (or its winner) could sit on page 2+ and be
     invisible - so at resume time its Arr record 'didn't exist', the Arr
     changeCategory call was skipped, and the category never changed.
@@ -690,6 +695,7 @@ def get_arr_queue(base_url: str, api_key: str, app_type: str, page_size: int = 2
     which carries its qualityProfileId - that's how ranking finds the
     profile a queue item belongs to without an extra API call per item."""
     include_param = "includeSeries" if app_type == "Sonarr" else "includeMovie"
+    unknown_param = "includeUnknownSeriesItems" if app_type == "Sonarr" else "includeUnknownMovieItems"
     records: List[Dict[str, Any]] = []
     page = 1
     try:
@@ -697,7 +703,7 @@ def get_arr_queue(base_url: str, api_key: str, app_type: str, page_size: int = 2
             res = requests.get(
                 f"{base_url.rstrip('/')}/api/v3/queue",
                 headers={"X-Api-Key": api_key},
-                params={"includeUnknownSeriesItems": "true", include_param: "true",
+                params={unknown_param: "true", include_param: "true",
                         "pageSize": page_size, "page": page},
                 timeout=15
             )
@@ -709,10 +715,10 @@ def get_arr_queue(base_url: str, api_key: str, app_type: str, page_size: int = 2
             if not batch or len(records) >= total:
                 break
             page += 1
-        return records
+        return records, True
     except Exception as e:
         log(f"[Arr API] Error fetching queue from {base_url} (page {page}): {e}")
-        return records
+        return records, False
 
 
 def get_post_import_categories(base_url: str, api_key: str, app_type: str) -> Dict[str, str]:
@@ -1422,6 +1428,130 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Stuck imports (log only)
+# ─────────────────────────────────────────────────────────────────────────────
+
+STUCK_STATES = {"importPending", "importBlocked", "importing", "importFailed"}
+# How long an item must be gone before it counts as resolved. Arr's queue is
+# briefly empty after a restart, which would otherwise look like a resolution.
+STUCK_GONE_SECONDS = 600
+STUCK_MAX_REASONS = 5
+
+
+def log_stuck(msg: str) -> None:
+    """To the main log and to a small one of its own, which isn't rotated
+    away by the main log's per-run lines."""
+    log(msg)
+    with open(STUCK_LOG_FILE, "a") as f:
+        f.write(f"[{datetime.datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+
+
+def stuck_reason(records: List[Dict[str, Any]]) -> str:
+    """Arr's own explanation. A pack repeats the same message for every file,
+    so each distinct message is given once."""
+    messages = set()
+    for record in records:
+        if record.get("errorMessage"):
+            messages.add(record["errorMessage"].strip())
+        for status in record.get("statusMessages") or []:
+            # Without messages, the title itself is the explanation.
+            messages.update(m.strip() for m in status.get("messages") or [status.get("title") or ""])
+    messages.discard("")
+    return "; ".join(sorted(messages)) or "no reason given"
+
+
+def format_age(seconds: float) -> str:
+    minutes = int(seconds // 60)
+    if minutes < 60:
+        return f"{minutes}m"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}m" if hours < 48 else f"{hours // 24}d {hours % 24}h"
+
+
+def stuck_outcome(base_url: str, api_key: str, download_id: str, since: float) -> str:
+    """What Arr's history says happened to a download after it got stuck."""
+    try:
+        res = requests.get(f"{base_url.rstrip('/')}/api/v3/history", headers={"X-Api-Key": api_key},
+                           params={"downloadId": download_id, "page": 1, "pageSize": 250,
+                                   "sortKey": "date", "sortDirection": "descending"}, timeout=15)
+        res.raise_for_status()
+        events = {
+            r.get("eventType") for r in res.json().get("records", [])
+            if r.get("downloadId", "").lower() == download_id.lower()
+            and datetime.datetime.strptime(r["date"][:19], "%Y-%m-%dT%H:%M:%S")
+                .replace(tzinfo=datetime.timezone.utc).timestamp() >= since
+        }
+    except Exception as e:
+        return f"left the queue, outcome unknown ({type(e).__name__})"
+    if "downloadFolderImported" in events:
+        return "imported"
+    if "downloadFailed" in events:
+        return "marked as failed"
+    if "downloadIgnored" in events:
+        return "ignored"
+    return "removed from the queue without importing"
+
+
+def watch_stuck_imports(app_label: str, base_url: str, api_key: str, queue: List[Dict[str, Any]],
+                        managed_hashes: set, stuck: Dict[str, Any], threshold_seconds: float, now: float) -> None:
+    """Logs finished downloads that Arr hasn't imported, why, and what became
+    of them. Never changes anything in Arr or qBittorrent. Only call this with
+    a complete queue: a missing item is taken to have been dealt with."""
+    waiting: Dict[str, List[Dict[str, Any]]] = {}
+    for item in queue:
+        if download_hash(item) and item.get("trackedDownloadState") in STUCK_STATES:
+            waiting.setdefault(download_hash(item), []).append(item)
+
+    for h, records in waiting.items():
+        if h in managed_hashes:
+            continue
+        entry = stuck.setdefault(f"{app_label}:{h}", {
+            "service": app_label, "download_id": records[0]["downloadId"],
+            "title": records[0].get("title") or h, "first_seen": now, "reasons": [],
+        })
+        entry.pop("gone_since", None)
+        if now - entry["first_seen"] < threshold_seconds:
+            continue
+        reason = stuck_reason(records)
+        if reason not in entry["reasons"] and len(entry["reasons"]) < STUCK_MAX_REASONS:
+            verb = "Still stuck, new reason" if entry["reasons"] else "Stuck import"
+            entry["reasons"].append(reason)
+            log_stuck(f"[{app_label}] {verb}: '{entry['title']}' finished but not imported after "
+                      f"{format_age(now - entry['first_seen'])} ({records[0]['trackedDownloadState']}): {reason}")
+
+    for key, entry in list(stuck.items()):
+        h = entry["download_id"].lower()
+        if entry["service"] != app_label or (h in waiting and h not in managed_hashes):
+            continue
+        if h in managed_hashes:
+            outcome = "now handled as superseded"
+        elif now - entry.setdefault("gone_since", now) < STUCK_GONE_SECONDS:
+            continue
+        else:
+            outcome = stuck_outcome(base_url, api_key, entry["download_id"], entry["first_seen"]) if entry["reasons"] else ""
+        if entry["reasons"]:
+            log_stuck(f"[{app_label}] No longer stuck: '{entry['title']}' after "
+                      f"{format_age(entry.get('gone_since', now) - entry['first_seen'])}: {outcome}")
+        del stuck[key]
+
+
+def load_stuck_state() -> Dict[str, Any]:
+    try:
+        return json.loads(STUCK_STATE_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log(f"Couldn't read {STUCK_STATE_FILE.name}, starting it over: {e}")
+        return {}
+
+
+def save_stuck_state(stuck: Dict[str, Any]) -> None:
+    tmp = STUCK_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(stuck, indent=2))
+    tmp.replace(STUCK_STATE_FILE)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Update check (notify-only)
 #
 # Checked once at the start of every run (when settings.update.check_for_
@@ -1571,7 +1701,7 @@ def check_for_updates(update_cfg: Dict[str, Any], notify_state_path: Path) -> No
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    global SCRIPT_DIR, LOG_FILE, STATE_FILE, LOCK_FILE
+    global SCRIPT_DIR, LOG_FILE, STATE_FILE, LOCK_FILE, STUCK_STATE_FILE, STUCK_LOG_FILE
     global PAUSE_TAG, PURGE_PROGRESS_THRESHOLD, ENABLE_PURGE
     global EXCLUDED_TRACKERS, TRACKER_MB_THRESHOLDS, DISCORD_WEBHOOK_URL, RESUME_MAX_ATTEMPTS_BEFORE_ALERT
 
@@ -1592,6 +1722,8 @@ def main() -> None:
     LOG_FILE = SCRIPT_DIR / "arr_qui_watcher.log"
     STATE_FILE = SCRIPT_DIR / "paused_superseded.json"
     LOCK_FILE = SCRIPT_DIR / "watcher.lock"
+    STUCK_STATE_FILE = SCRIPT_DIR / "stuck_imports.json"
+    STUCK_LOG_FILE = SCRIPT_DIR / "stuck_imports.log"
 
     # DISCORD_WEBHOOK_URL is needed by check_for_updates() (for the update
     # notification), so it's pulled out ahead of the rest of the settings.
@@ -1689,7 +1821,8 @@ def main() -> None:
     # anything actually downloading right now, on any configured qBit
     # backend. See any_active_download's docstring for why this is based
     # on live qBit state (dlspeed) rather than Arr's queue listing.
-    instance_queues = {inst["label"]: get_arr_queue(inst["base_url"], inst["api_key"], inst["type"]) for inst in valid_instances}
+    fetched = {inst["label"]: get_arr_queue(inst["base_url"], inst["api_key"], inst["type"]) for inst in valid_instances}
+    instance_queues = {label: records for label, (records, _) in fetched.items()}
     proxy_clients = {inst["label"]: QBitProxyClient(inst["qui_proxy"], qui_url) for inst in valid_instances}
     managed_hashes = {meta.get("hash") for meta in tracked_state.values() if meta.get("hash")}
     safe_to_resume = not any_active_download(list(proxy_clients.values()), managed_hashes)
@@ -1707,6 +1840,22 @@ def main() -> None:
                          profile_rankings)
 
     save_tracked_state(tracked_state)
+
+    # After the real work and its state are done, and unable to interrupt it.
+    try:
+        stuck_minutes = float(settings["stuck_import_minutes"])
+        if stuck_minutes > 0:
+            stuck = load_stuck_state()
+            for inst in valid_instances:
+                records, complete = fetched[inst["label"]]
+                if complete:
+                    managed = {m.get("hash") for m in tracked_state.values() if m.get("service") == inst["label"]}
+                    watch_stuck_imports(inst["label"], inst["base_url"], inst["api_key"], records, managed,
+                                        stuck, stuck_minutes * 60, time.time())
+            save_stuck_state(stuck)
+    except Exception as e:
+        log(f"Stuck import check failed: {type(e).__name__}: {e}")
+
     send_discord_batch(DISCORD_EVENTS)
     log("=== Run Completed ===")
 
