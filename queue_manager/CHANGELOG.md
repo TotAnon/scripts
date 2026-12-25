@@ -8,6 +8,21 @@ notification with the changelog since your version - see the `update.*`
 config keys in `queue_manager.yml` for the source repo/branch, and the
 "Update check" section in `queue_manager.py`.
 
+## [1.8.0] - 2026-12-25
+
+### Added
+- **Stuck import log.** When a finished download still hasn't been imported
+  after an hour, its title and the reason Radarr/Sonarr gives are written to
+  `stuck_imports.log` and the main log. Another line follows when it's no
+  longer stuck, saying whether it was imported, marked as failed, ignored
+  or removed.
+  This only logs: it changes nothing and sends nothing to Discord. Set
+  `settings.stuck_import_minutes` to change the wait, or to 0 to turn it off.
+
+### Fixed
+- Downloads Radarr can't match to a movie are now included when reading its
+  queue, as Sonarr's already were. They're never ranked.
+
 ## [1.7.1] - 2026-12-24
 
 ### Fixed
