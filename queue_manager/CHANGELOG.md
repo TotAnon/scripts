@@ -8,6 +8,30 @@ notification with the changelog since your version - see the `update.*`
 config keys in `queue_manager.yml` for the source repo/branch, and the
 "Update check" section in `queue_manager.py`.
 
+## [1.7.1] - 2026-12-24
+
+### Fixed
+- **Season packs are now judged once, as a whole.** Sonarr's queue lists a
+  pack once per episode, and each of those was handled separately. That
+  meant:
+  - A pack could be paused or purged because a better release existed for
+    just one of its episodes. Now a download only loses if it isn't the
+    best option for *any* episode it covers. Otherwise it's left alone and
+    the log says why.
+  - A purged pack was removed once, then failed once more for every other
+    episode, posting an error to Discord each time. It's now removed once.
+  - Identical packs could each win some of the episodes. Progress is now
+    read once per download per run, and a full tie always resolves the
+    same way.
+- **Finished downloads are never paused.** A loser that's already at 100%
+  keeps seeding. It's still cleared from Arr's queue and moved to its
+  post-import category once nothing is downloading.
+- The same download listed twice for one episode no longer competes with
+  itself.
+- **Downloads Sonarr can't match to an episode are left alone.** They used
+  to be grouped by show, so two different unmatched episodes of the same
+  show could compete and one be paused or purged.
+
 ## [1.7.0] - 2026-11-05
 
 ### Added

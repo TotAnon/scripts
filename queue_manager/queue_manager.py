@@ -64,7 +64,7 @@ from urllib.parse import urlparse
 import requests
 import yaml
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config defaults
@@ -893,7 +893,11 @@ def deciding_factor(winner_key: tuple, loser_key: tuple) -> str:
     for name, w, l in zip(RANK_FACTORS, winner_key, loser_key):
         if w != l:
             return name
-    return "nothing (full tie, kept Arr's queue order)"
+    return "nothing (full tie, picked by download ID)"
+
+
+# At or above this, a download counts as finished.
+FINISHED_PROGRESS = 0.999
 
 
 def normalize_progress(raw_progress: float) -> float:
@@ -968,6 +972,96 @@ def make_tracked_entry(h: str, name: str, target_id: Any, app_label: str, phase:
     }
 
 
+def download_hash(item: Dict[str, Any]) -> str:
+    return (item.get("downloadId") or "").lower()
+
+
+def plan_supersedes(grouped: Dict[Any, List[Dict[str, Any]]], already_tracked_hashes: set,
+                    profile_rankings: Optional[Dict[int, Dict[int, int]]],
+                    get_progress) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Decides which downloads are superseded, without touching anything.
+
+    Arr's queue has one record per episode, so a season pack shows up once
+    for every episode it contains. Each target (episode/movie) is ranked on
+    its own, but the verdict is per DOWNLOAD: it's only superseded if it
+    isn't the best candidate for any target it covers. A pack that loses one
+    episode to a better single is still needed for the rest, so it's kept.
+    This also guarantees every target's best candidate is left alone.
+
+    get_progress(hash) returns live progress (0.0-1.0) or None. It must give
+    the same answer for the whole run, otherwise two identical packs could
+    each win some episodes as their progress moves between lookups.
+
+    Returns (superseded, kept_partial):
+      - superseded: one entry per losing download, with the winner that
+        beat it on the most targets
+      - kept_partial: downloads that lost some targets but not all"""
+    covers: Dict[str, int] = {}                      # hash -> targets it's a candidate for
+    losses: Dict[str, List[Dict[str, Any]]] = {}     # hash -> one record per target it lost
+
+    for target_id, items in grouped.items():
+        # One entry per download: the same download listed twice for a
+        # target must not compete with itself. Sorted by hash so a full tie
+        # resolves the same way for every episode of a pack.
+        by_hash = {download_hash(i): i for i in items if download_hash(i) not in already_tracked_hashes}
+        candidates = [by_hash[h] for h in sorted(by_hash)]
+        for h in by_hash:
+            covers[h] = covers.get(h, 0) + 1
+        if len(candidates) <= 1:
+            continue
+
+        # Rank by (quality position, CF, revision) first - the common case
+        # is a real upgrade, which this alone already decides, with no qBit
+        # round trips needed. Only when multiple candidates tie on all
+        # three does live progress matter (see calculate_rank's docstring)
+        # - so only look it up for the ones actually tied for first place.
+        quality_positions, quality_problems = resolve_quality_positions(candidates, profile_rankings)
+        progress: Dict[str, float] = {}
+
+        def key(i: Dict[str, Any]) -> tuple:
+            h = download_hash(i)
+            return calculate_rank(i, quality_positions.get(h, 0), progress.get(h, 0.0))
+
+        candidates.sort(key=key, reverse=True)
+        top_key = key(candidates[0])[:3]
+        tied_at_top = [i for i in candidates if key(i)[:3] == top_key]
+
+        notes = []
+        if quality_problems:
+            notes.append(f"Quality position unknown for target {target_id} - treating quality as equal "
+                         f"and ranking by CF score: {'; '.join(quality_problems)}")
+        if len(tied_at_top) > 1:
+            for i in tied_at_top:
+                progress[download_hash(i)] = get_progress(download_hash(i)) or 0.0
+            candidates.sort(key=key, reverse=True)
+            tie_summary = ", ".join(f"{(i.get('title') or i.get('downloadId'))!r}={progress[download_hash(i)] * 100:.1f}%"
+                                    for i in tied_at_top)
+            notes.append(f"Tied on quality/CF/revision for target {target_id}, deciding by live progress: {tie_summary}")
+
+        winner = candidates[0]
+        for loser in candidates[1:]:
+            losses.setdefault(download_hash(loser), []).append({
+                "item": loser, "winner": winner, "target_id": target_id,
+                "factor": deciding_factor(key(winner), key(loser)), "notes": notes,
+            })
+
+    superseded, kept_partial = [], []
+    for h, lost in losses.items():
+        if len(lost) < covers[h]:
+            kept_partial.append({"item": lost[0]["item"], "lost": len(lost), "covers": covers[h]})
+            continue
+        wins: Dict[str, int] = {}
+        for l in lost:
+            wh = download_hash(l["winner"])
+            wins[wh] = wins.get(wh, 0) + 1
+        main_winner = max(wins, key=lambda wh: wins[wh])
+        verdict = dict(next(l for l in lost if download_hash(l["winner"]) == main_winner))
+        verdict["covers"] = covers[h]
+        verdict["other_winners"] = len(wins) - 1
+        superseded.append(verdict)
+    return superseded, kept_partial
+
+
 def process_service(app_label: str, base_url: str, api_key: str, proxy_client: QBitProxyClient,
                      media_key: str, app_type: str, tracked_state: Dict[str, Any],
                      queue: List[Dict[str, Any]], safe_to_resume: bool,
@@ -984,19 +1078,17 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
         if not download_id:
             continue
 
+        # Not matched to an episode/movie by Arr: there's no way to tell what
+        # it competes with, so it's never ranked.
         target_id = item.get(media_key)
-        if not target_id and media_key == "episodeId":
-            target_id = item.get("seriesId")
         if not target_id:
             continue
 
         grouped.setdefault(target_id, []).append(item)
 
-    hash_to_queue_item = {
-        i.get("downloadId", "").lower(): i
-        for items in grouped.values() for i in items
-        if i.get("downloadId")
-    }
+    # From the whole queue, so an already-tracked download that Arr no longer
+    # matches to anything can still have its queue entry cleared.
+    hash_to_queue_item = {download_hash(i): i for i in queue if download_hash(i)}
 
     already_tracked_hashes = {meta.get("hash", k) for k, meta in tracked_state.items() if meta.get("service") == app_label}
     # Keys created by the detection loop below, during this very call -
@@ -1008,140 +1100,119 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
     freshly_tracked_this_run: set = set()
 
     # ----- Detect new supersede events (skip hashes we're already tracking/managing) -----
-    for target_id, items in grouped.items():
-        fresh_items = [i for i in items if i.get("downloadId", "").lower() not in already_tracked_hashes]
-        if len(fresh_items) <= 1:
-            continue
+    # Live progress is read once per download per run, so every episode of a
+    # season pack is judged on the same number.
+    progress_cache: Dict[str, Optional[float]] = {}
 
-        # Rank by (quality position, CF, revision) first - the common case
-        # is a real upgrade, which this alone already decides, with no qBit
-        # round trips needed. Only when multiple candidates tie on all
-        # three does live progress matter (see calculate_rank's docstring)
-        # - so only pay for those lookups, and only for the items actually
-        # tied for first place, not every candidate in the group.
-        quality_positions, quality_problems = resolve_quality_positions(fresh_items, profile_rankings)
-        if quality_problems:
-            log(f"[{app_label}] Quality position unknown for target {target_id} - treating quality as equal "
-                f"and ranking by CF score: {'; '.join(quality_problems)}")
+    def live_progress(h: str) -> Optional[float]:
+        if h not in progress_cache:
+            live = proxy_client.get_live_torrent(h) if h else None
+            progress_cache[h] = normalize_progress(live["progress"]) if live and "progress" in live else None
+        return progress_cache[h]
 
-        def qpos(i: Dict[str, Any]) -> int:
-            return quality_positions.get((i.get("downloadId") or "").lower(), 0)
+    superseded, kept_partial = plan_supersedes(grouped, already_tracked_hashes, profile_rankings, live_progress)
 
-        fresh_items.sort(key=lambda i: calculate_rank(i, qpos(i)), reverse=True)
-        top_key = calculate_rank(fresh_items[0], qpos(fresh_items[0]))[:3]
-        tied_at_top = [i for i in fresh_items if calculate_rank(i, qpos(i))[:3] == top_key]
+    for kept in kept_partial:
+        log(f"[{app_label}] Keeping '{kept['item'].get('title', kept['item'].get('downloadId'))}' - a better release exists for "
+            f"{kept['lost']} of its {kept['covers']} queued episodes, but it's still the best for the rest.")
 
-        item_progress: Dict[str, float] = {}
-        if len(tied_at_top) > 1:
-            for i in tied_at_top:
-                dl_id = (i.get("downloadId") or "").lower()
-                if not dl_id:
-                    continue
-                live = proxy_client.get_live_torrent(dl_id)
-                if live and "progress" in live:
-                    item_progress[dl_id] = normalize_progress(live["progress"])
+    logged_notes: set = set()
+    for verdict in superseded:
+        loser, winner_item, target_id = verdict["item"], verdict["winner"], verdict["target_id"]
+        for note in verdict["notes"]:
+            if note not in logged_notes:
+                logged_notes.add(note)
+                log(f"[{app_label}] {note}")
 
-            fresh_items.sort(
-                key=lambda i: calculate_rank(i, qpos(i), item_progress.get((i.get("downloadId") or "").lower(), 0.0)),
-                reverse=True,
-            )
-
-            tie_summary = ", ".join(
-                f"{(i.get('title') or i.get('downloadId'))!r}={item_progress.get((i.get('downloadId') or '').lower(), 0.0) * 100:.1f}%"
-                for i in tied_at_top
-            )
-            log(f"[{app_label}] Tied on quality/CF/revision for target {target_id}, deciding by live progress: {tie_summary}")
-
-        def full_key(i: Dict[str, Any]) -> tuple:
-            return calculate_rank(i, qpos(i), item_progress.get((i.get("downloadId") or "").lower(), 0.0))
-
-        winner_item = fresh_items[0]
         winner_name = winner_item.get("title") or winner_item.get("downloadId", "unknown release")
+        if verdict["other_winners"]:
+            winner_name += f" (+{verdict['other_winners']} other release(s))"
         winner_score = winner_item.get("customFormatScore", 0)
         winner_indexer = clean_indexer_label(winner_item.get("indexer", ""))
-        superseded_items = fresh_items[1:]
 
-        # Fetched/logged for every decision, not just tied ones - so a log
-        # or Discord message always shows what the winner's own progress
-        # was, not just the loser's. Without this, there's no way to tell
-        # after the fact whether pausing/purging a partially-downloaded
-        # loser was actually justified by a genuinely-further-along
-        # winner, or just by a tie-break/ranking quirk.
-        winner_hash = (winner_item.get("downloadId") or "").lower()
-        winner_progress = item_progress.get(winner_hash)
-        if winner_progress is None and winner_hash:
-            live = proxy_client.get_live_torrent(winner_hash)
-            if live and "progress" in live:
-                winner_progress = normalize_progress(live["progress"])
+        # Looked up for every decision, not just tied ones - so a log or
+        # Discord message always shows what the winner's own progress was,
+        # not just the loser's. Without this, there's no way to tell after
+        # the fact whether pausing/purging a partially-downloaded loser was
+        # actually justified by a genuinely-further-along winner, or just by
+        # a tie-break/ranking quirk.
+        winner_progress = live_progress(download_hash(winner_item))
         winner_progress_label = f"{winner_progress * 100:.1f}%" if winner_progress is not None else "unknown"
-
         winner_quality = ((winner_item.get("quality") or {}).get("quality") or {}).get("name") or "unknown quality"
-        log(f"[{app_label}] Superseded: winner='{winner_name}' [{winner_quality}] [CF {winner_score}] [{winner_indexer}] "
-            f"({winner_progress_label} downloaded) over {len(superseded_items)} other candidate(s) for target {target_id}, "
-            f"decided by {deciding_factor(full_key(winner_item), full_key(superseded_items[0]))}.")
 
-        for loser in superseded_items:
-            loser_hash = loser.get("downloadId")
-            if not loser_hash:
-                continue
+        h = download_hash(loser)
+        loser_title = loser.get("title", h)
+        loser_score = loser.get("customFormatScore", 0)
+        raw_indexer = loser.get("indexer", "") or ""
+        loser_indexer = clean_indexer_label(raw_indexer)
+        loser_quality = ((loser.get("quality") or {}).get("quality") or {}).get("name") or "unknown quality"
+        scope = f"all {verdict['covers']} of its queued episodes" if verdict["covers"] > 1 else f"target {target_id}"
+        log(f"[{app_label}] Superseded: '{loser_title}' [{loser_quality}] [CF {loser_score}] [{loser_indexer}] loses {scope} to "
+            f"'{winner_name}' [{winner_quality}] [CF {winner_score}] [{winner_indexer}] ({winner_progress_label} downloaded), "
+            f"decided by {verdict['factor']}.")
 
-            h = loser_hash.lower()
-            loser_score = loser.get("customFormatScore", 0)
-            raw_indexer = loser.get("indexer", "") or ""
-            loser_indexer = clean_indexer_label(raw_indexer)
+        if any(tracker_matches(t, raw_indexer) for t in EXCLUDED_TRACKERS):
+            log(f"[{app_label}] Skipping '{loser_title}' - tracker '{raw_indexer}' is on the excluded list, leaving it untouched.")
+            continue
 
-            loser_quality = ((loser.get("quality") or {}).get("quality") or {}).get("name") or "unknown quality"
-            log(f"[{app_label}] '{loser.get('title', loser_hash)}' [{loser_quality}] [CF {loser_score}] loses to the winner "
-                f"on {deciding_factor(full_key(winner_item), full_key(loser))}.")
+        tracker_min_mb = get_tracker_min_mb(raw_indexer, TRACKER_MB_THRESHOLDS)
 
-            if any(tracker_matches(t, raw_indexer) for t in EXCLUDED_TRACKERS):
-                log(f"[{app_label}] Skipping '{loser.get('title', loser_hash)}' - tracker '{raw_indexer}' is on the excluded list, leaving it untouched.")
-                continue
+        # Already finished: pausing would only stop it seeding. Track it so
+        # its Arr queue entry is still cleaned up once downloads are done.
+        if (live_progress(h) or 0.0) >= FINISHED_PROGRESS:
+            log(f"[{app_label}] '{loser_title}' has already finished downloading; leaving it seeding.")
+            entry = make_tracked_entry(
+                h, loser_title, target_id, app_label, "paused",
+                winner_name, winner_score, loser_score, winner_indexer, loser_indexer, tracker_min_mb,
+                winner_progress, loser.get("downloadClient"),
+            )
+            entry["never_paused"] = True
+            tracked_state[f"{app_label}:{h}"] = entry
+            freshly_tracked_this_run.add(f"{app_label}:{h}")
+            continue
 
-            tracker_min_mb = get_tracker_min_mb(raw_indexer, TRACKER_MB_THRESHOLDS)
+        result = attempt_pause_and_read_progress(proxy_client, h)
 
-            result = attempt_pause_and_read_progress(proxy_client, h)
+        if result is None:
+            name = loser_title
+            log(f"[{app_label}] Could not confirm pause + live progress for '{name}'; leaving pending and deferring the purge/track decision.")
+            tracked_state[f"{app_label}:{h}"] = make_tracked_entry(
+                h, name, target_id, app_label, "pending_check",
+                winner_name, winner_score, loser_score, winner_indexer, loser_indexer, tracker_min_mb,
+                winner_progress, loser.get("downloadClient"),
+            )
+            freshly_tracked_this_run.add(f"{app_label}:{h}")
+            continue
 
-            if result is None:
-                name = loser.get("title", loser_hash)
-                log(f"[{app_label}] Could not confirm pause + live progress for '{name}'; leaving pending and deferring the purge/track decision.")
-                tracked_state[f"{app_label}:{h}"] = make_tracked_entry(
-                    h, name, target_id, app_label, "pending_check",
-                    winner_name, winner_score, loser_score, winner_indexer, loser_indexer, tracker_min_mb,
-                    winner_progress, loser.get("downloadClient"),
-                )
-                freshly_tracked_this_run.add(f"{app_label}:{h}")
-                continue
+        progress, live_name, downloaded_bytes = result
+        name = live_name or loser_title
 
-            progress, live_name, downloaded_bytes = result
-            name = live_name or loser.get("title", loser_hash)
+        would_purge, should_purge, amount_label = decide_purge(tracker_min_mb, downloaded_bytes, progress)
+        disabled_note = "deletion disabled" if (would_purge and not ENABLE_PURGE) else None
 
-            would_purge, should_purge, amount_label = decide_purge(tracker_min_mb, downloaded_bytes, progress)
-            disabled_note = "deletion disabled" if (would_purge and not ENABLE_PURGE) else None
-
-            if should_purge:
-                log(f"[{app_label}] [Live qBit, post-pause] {amount_label}. Removing '{name}' via Arr (with file deletion)")
-                ok = delete_arr_queue_item(base_url, api_key, loser.get("id"), remove_from_client=True)
-                if not ok:
-                    log(f"[{app_label}] Arr queue removal for '{name}' failed; leaving it in place for a future run to retry.")
-                    record_event("error", text=f"**{app_label}**: failed to remove `{name}` via Arr (queue id {loser.get('id')}) - will retry next run")
-                else:
-                    record_event("purge", app_name=app_type, app_label=app_label, name=name, score=loser_score,
-                                 amount_display=amount_label, winner_name=winner_name, winner_score=winner_score,
-                                 winner_indexer=winner_indexer, loser_indexer=loser_indexer, winner_progress=winner_progress)
+        if should_purge:
+            log(f"[{app_label}] [Live qBit, post-pause] {amount_label}. Removing '{name}' via Arr (with file deletion)")
+            ok = delete_arr_queue_item(base_url, api_key, loser.get("id"), remove_from_client=True)
+            if not ok:
+                log(f"[{app_label}] Arr queue removal for '{name}' failed; leaving it in place for a future run to retry.")
+                record_event("error", text=f"**{app_label}**: failed to remove `{name}` via Arr (queue id {loser.get('id')}) - will retry next run")
             else:
-                log(f"[{app_label}] [Live qBit, post-pause] {amount_label}. Tagging + deprioritizing '{name}' (already paused){' - would have purged, but ENABLE_PURGE is disabled' if disabled_note else ''}")
-                proxy_client.tag_and_deprioritize(h)
-                tracked_state[f"{app_label}:{h}"] = make_tracked_entry(
-                    h, name, target_id, app_label, "paused",
-                    winner_name, winner_score, loser_score, winner_indexer, loser_indexer, tracker_min_mb,
-                    winner_progress, loser.get("downloadClient"),
-                )
-                freshly_tracked_this_run.add(f"{app_label}:{h}")
-                record_event("pause", app_name=app_type, app_label=app_label, name=name, score=loser_score,
+                record_event("purge", app_name=app_type, app_label=app_label, name=name, score=loser_score,
                              amount_display=amount_label, winner_name=winner_name, winner_score=winner_score,
-                             winner_indexer=winner_indexer, loser_indexer=loser_indexer, note=disabled_note,
-                             winner_progress=winner_progress)
+                             winner_indexer=winner_indexer, loser_indexer=loser_indexer, winner_progress=winner_progress)
+        else:
+            log(f"[{app_label}] [Live qBit, post-pause] {amount_label}. Tagging + deprioritizing '{name}' (already paused){' - would have purged, but ENABLE_PURGE is disabled' if disabled_note else ''}")
+            proxy_client.tag_and_deprioritize(h)
+            tracked_state[f"{app_label}:{h}"] = make_tracked_entry(
+                h, name, target_id, app_label, "paused",
+                winner_name, winner_score, loser_score, winner_indexer, loser_indexer, tracker_min_mb,
+                winner_progress, loser.get("downloadClient"),
+            )
+            freshly_tracked_this_run.add(f"{app_label}:{h}")
+            record_event("pause", app_name=app_type, app_label=app_label, name=name, score=loser_score,
+                         amount_display=amount_label, winner_name=winner_name, winner_score=winner_score,
+                         winner_indexer=winner_indexer, loser_indexer=loser_indexer, note=disabled_note,
+                         winner_progress=winner_progress)
 
     # ----- Resume-management pass -----
     to_drop = []
@@ -1173,13 +1244,13 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
                 if proxy_client.ensure_category(raw_hash, expected_category):
                     log(f"[{app_label}] '{meta.get('name')}' category corrected to '{expected_category}'.")
                     meta["expected_category"] = expected_category
-                elif progress >= 0.999:
+                elif progress >= FINISHED_PROGRESS:
                     # Don't drop it with the wrong category - keep tracking
                     # until the category sticks.
                     log(f"[{app_label}] '{meta.get('name')}' finished but category still isn't '{expected_category}'; keeping it tracked to retry.")
                     continue
 
-            if progress >= 0.999:
+            if progress >= FINISHED_PROGRESS:
                 log(f"[{app_label}] '{meta.get('name')}' finished downloading; no longer tracking.")
                 to_drop.append(thash)
                 continue
@@ -1211,6 +1282,14 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
             continue
 
         if phase == "pending_check":
+            # Finished while waiting for the pause to take: don't pause it now.
+            live_data = proxy_client.get_live_torrent(raw_hash)
+            if live_data and normalize_progress(live_data.get("progress", 0.0)) >= FINISHED_PROGRESS:
+                log(f"[{app_label}] '{meta.get('name')}' has already finished downloading; leaving it seeding.")
+                meta["phase"] = "paused"
+                meta["never_paused"] = True
+                continue
+
             result = attempt_pause_and_read_progress(proxy_client, raw_hash)
             if result is None:
                 log(f"[{app_label}] Still can't confirm pause + live progress for '{meta.get('name')}'; remains pending.")
@@ -1265,6 +1344,8 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
             # failure, since it stayed in Arr's queue forever even though
             # nothing was downloading it anymore).
             if not safe_to_resume:
+                if meta.get("never_paused"):
+                    continue
                 proxy_client.bottom_queue(raw_hash)
                 log(f"[{app_label}] '{meta.get('name')}' could resume, but something is still actively downloading elsewhere; holding.")
                 continue
@@ -1306,8 +1387,11 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
                         category_note = f" - category change to `{expected_category}` not confirmed yet, will keep retrying"
                         record_event("error", text=f"**{app_label}**: `{meta.get('name')}` resumed but couldn't be moved to `{expected_category}` yet - retrying every run")
 
-                log(f"[{app_label}] '{meta.get('name')}' resumed{suffix}.{category_note}")
-                record_event("resume", text=f"**{app_label}**: `{meta.get('name')}`{suffix}{winner_note}{category_note}")
+                if meta.get("never_paused"):
+                    log(f"[{app_label}] '{meta.get('name')}' had already finished; Arr queue entry cleared.{category_note}")
+                else:
+                    log(f"[{app_label}] '{meta.get('name')}' resumed{suffix}.{category_note}")
+                    record_event("resume", text=f"**{app_label}**: `{meta.get('name')}`{suffix}{winner_note}{category_note}")
                 meta["phase"] = "completing"
                 meta["resume_attempts"] = 0
                 meta["consecutive_unreachable"] = 0
