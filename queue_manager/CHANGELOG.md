@@ -8,6 +8,38 @@ notification with the changelog since your version - see the `update.*`
 config keys in `queue_manager.yml` for the source repo/branch, and the
 "Update check" section in `queue_manager.py`.
 
+## [1.9.0] - 2026-12-30
+
+### Added
+Every new download is now checked once, as soon as qBittorrent knows its
+files. Each message links to the torrent's page on its tracker.
+- **Incomplete season packs.** A pack's files are compared with Sonarr's
+  episode list, counting only episodes that had aired when it was uploaded.
+  - Missing more than `pack_fail_over` (3): it's failed and blocklisted, so
+    Sonarr looks for another one. The torrent is only deleted below the same
+    threshold as any other purge. Otherwise it finishes and seeds.
+    It comes off the blocklist after `pack_retry_days` (7), so a fixed upload
+    with the same name can be grabbed. If it's still the same torrent, it's
+    failed again without another message.
+  - Missing `pack_pause_from` (1) or more: it's paused for you to decide.
+  - An episode next to a file about twice the normal size is reported as
+    probably being inside that file, and never causes a fail.
+- **Loops.** A release that was imported before, isn't better than the
+  current file and gets grabbed again is handled like any other loser, but
+  never deleted. The message says which part of the title doesn't match the
+  file. It's also blocklisted (`loop_blocklist`), so it isn't grabbed again.
+- **ID-only matches.** Sonarr/Radarr won't import these by themselves. The
+  message says why the name doesn't match and how likely it's the right one.
+
+### Changed
+- **`queue_manager.sh` changed:** these settings are at the top of it. Paste
+  the new version into User Scripts to change them there. Without that, the
+  defaults or your yml are used.
+
+### Fixed
+- Many reports in one run could go over Discord's size limit for a single
+  message, and Discord would drop them. They're now split up.
+
 ## [1.8.0] - 2026-12-25
 
 ### Added
