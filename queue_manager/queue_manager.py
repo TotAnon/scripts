@@ -89,6 +89,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "pack_check": True,
         "pack_fail_over": 3,    # fail a season pack missing more episodes than this
         "pack_pause_from": 1,   # pause it from this many missing episodes; 0 never pauses
+        "pack_retry_days": 7,   # days a failed pack stays blocklisted; 0 = until you clear it
         "loop_check": True,
         "loop_blocklist": True,
         "id_match_check": True,
@@ -125,7 +126,7 @@ def load_config(path: Path) -> Dict[str, Any]:
 
 
 # Settings that queue_manager.sh can set, as QM_<NAME>. They win over the yml.
-ENV_SETTINGS = {"pack_check": bool, "pack_fail_over": int, "pack_pause_from": int,
+ENV_SETTINGS = {"pack_check": bool, "pack_fail_over": int, "pack_pause_from": int, "pack_retry_days": int,
                 "loop_check": bool, "loop_blocklist": bool, "id_match_check": bool}
 
 
@@ -1502,6 +1503,8 @@ DOUBLE_EPISODE_RATIO = 1.7
 # Runs to wait for Arr to write its history record before going without it.
 HISTORY_WAIT_RUNS = 5
 CHECKED_KEEP_SECONDS = 30 * 86400
+# Arr can keep listing a download for a moment after it was failed.
+FAILED_SETTLE_SECONDS = 600
 TRACKER_LINK_PARAMS = {"id", "torrentid"}
 
 
@@ -1807,7 +1810,7 @@ def check_new_downloads(app_label: str, app_type: str, base_url: str, api_key: s
         key = f"{app_label}:{h}"
         entry = checked.setdefault(key, {})
         entry["seen"] = now
-        if entry.get("done") or key in tracked_state:
+        if entry.get("done") or key in tracked_state or now - entry.get("failed_at", 0) < FAILED_SETTLE_SECONDS:
             continue
         try:
             outcome = check_download(app_label, base_url, api_key, proxy_client, records, sonarr, entry, checked,
@@ -1816,14 +1819,43 @@ def check_new_downloads(app_label: str, app_type: str, base_url: str, api_key: s
             log(f"[{app_label}] Couldn't check '{records[0].get('title', h)}' yet, will retry: {type(e).__name__}")
             continue
         if outcome == "failed":
+            # Not "done": the same torrent can be grabbed again once it's off
+            # the blocklist, and has to be failed again then.
             failed.add(h)
+            entry.update(failed_at=now, blocklisted=True)
+            continue
         elif outcome == "tracked":
             added.add(key)
         entry["done"] = outcome != "retry"
 
-    for key in [k for k, v in checked.items() if now - v.get("seen", 0) > CHECKED_KEEP_SECONDS]:
+    retry_days = int(settings["pack_retry_days"])
+    due = [v for k, v in checked.items() if k.startswith(f"{app_label}:") and v.get("blocklisted")
+           and retry_days > 0 and now - v["failed_at"] >= retry_days * 86400]
+    if due:
+        unblock_packs(app_label, base_url, api_key, due)
+
+    for key in [k for k, v in checked.items() if now - v.get("seen", 0) > CHECKED_KEEP_SECONDS
+                and not (retry_days > 0 and v.get("blocklisted"))]:
         del checked[key]
     return failed, added
+
+
+def unblock_packs(app_label: str, base_url: str, api_key: str, entries: List[Dict[str, Any]]) -> None:
+    """Takes failed packs off Sonarr's blocklist. Most trackers don't give a
+    torrent's hash in search results, so Sonarr goes by its name and would
+    also refuse a fixed upload with the same name."""
+    try:
+        blocklist = arr_get(base_url, api_key, "blocklist", page=1, pageSize=1000, sortKey="date", sortDirection="descending").get("records", [])
+        for entry in entries:
+            for item in blocklist:
+                added = parse_utc(item.get("date"))
+                if item.get("seriesId") == entry["series_id"] and item.get("sourceTitle") == entry["release"] and added \
+                        and added.replace(tzinfo=datetime.timezone.utc).timestamp() >= entry["failed_at"] - 300:
+                    requests.delete(f"{base_url.rstrip('/')}/api/v3/blocklist/{item['id']}", headers={"X-Api-Key": api_key}, timeout=10).raise_for_status()
+            entry["blocklisted"] = False
+            log(f"[{app_label}] '{entry['release']}' is off the blocklist again, in case it's been fixed.")
+    except Exception as e:
+        log(f"[{app_label}] Couldn't take failed packs off the blocklist yet, will retry: {type(e).__name__}")
 
 
 def check_download(app_label: str, base_url: str, api_key: str, proxy_client: "QBitProxyClient", records: List[Dict[str, Any]],
@@ -1939,8 +1971,12 @@ def check_download(app_label: str, base_url: str, api_key: str, proxy_client: "Q
             log(f"{summary} Failing it didn't work yet, will retry.")
             return "retry"
         log(f"{summary} Failed and blocklisted; {result}.")
-        notice(app_label, "❌ Incomplete season pack failed", name, indexer, link,
-               [*lines, f"Blocklisted, so Sonarr looks for another one. {result[0].upper()}{result[1:]}."], COLOR_PURGE)
+        entry.update(series_id=first["seriesId"], release=(grab or {}).get("sourceTitle") or name)
+        days = int(settings["pack_retry_days"])
+        if not entry.get("told"):
+            notice(app_label, "❌ Incomplete season pack failed", name, indexer, link,
+                   [*lines, f"Blocklisted{f' for {days} days' if days else ''}, so Sonarr looks for another one. {result[0].upper()}{result[1:]}."], COLOR_PURGE)
+        entry["told"] = True
         return "failed"
 
     if len(missing) >= int(settings["pack_pause_from"]) > 0:

@@ -18,6 +18,9 @@ files. Each message links to the torrent's page on its tracker.
   - Missing more than `pack_fail_over` (3): it's failed and blocklisted, so
     Sonarr looks for another one. The torrent is only deleted below the same
     threshold as any other purge. Otherwise it finishes and seeds.
+    It comes off the blocklist after `pack_retry_days` (7), so a fixed upload
+    with the same name can be grabbed. If it's still the same torrent, it's
+    failed again without another message.
   - Missing `pack_pause_from` (1) or more: it's paused for you to decide.
   - An episode next to a file about twice the normal size is reported as
     probably being inside that file, and never causes a fail.

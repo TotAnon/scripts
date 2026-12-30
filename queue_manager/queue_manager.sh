@@ -14,6 +14,9 @@ export QM_PACK_FAIL_OVER=3
 # Missing at least this many (up to the number above): pause it and ask you.
 # 0 = never pause.
 export QM_PACK_PAUSE_FROM=1
+# A failed pack stays on Sonarr's blocklist for this many days, so a fixed
+# upload with the same name can be grabbed afterwards. 0 = until you clear it.
+export QM_PACK_RETRY_DAYS=7
 
 # Loops: a release that was imported and replaced before gets grabbed again.
 # It's paused, then finished once nothing else is downloading, never deleted.

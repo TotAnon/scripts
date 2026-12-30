@@ -52,6 +52,7 @@ Every new download is checked once, as soon as qBittorrent knows its files:
 
 - Only episodes that had aired when the pack was uploaded count as missing.
 - If a file is about twice the normal size, the missing episode next to it is probably inside it. That's reported, and never counts toward failing.
+- A failed pack only blocks that upload: the same pack on another tracker can still be grabbed. It comes off the blocklist after `pack_retry_days`, so a fixed upload with the same name can be grabbed too. If the same torrent comes back, it's failed again without another message.
 - If a pack has video files whose names can't be read, it's left alone and you're told.
 - Packs that finish before they can be checked are never paused. If they're missing too many, they're failed once Sonarr has imported what it can, and keep seeding.
 - Releases you pick yourself with an interactive search are never treated as a loop or reported as ID-only. Packs are still checked.
@@ -123,6 +124,7 @@ The other settings are explained in the yml itself. The ones you're most likely 
 | `pack_check`, `loop_check`, `id_match_check` | `true` | The checks on new downloads |
 | `pack_fail_over` | `3` | A season pack missing more episodes than this is failed |
 | `pack_pause_from` | `1` | A season pack missing at least this many is paused. `0` = never |
+| `pack_retry_days` | `7` | Days a failed pack stays on Sonarr's blocklist. `0` = until you clear it |
 | `loop_blocklist` | `true` | Blocklist looping releases so they aren't grabbed again |
 | `excluded_trackers` | none | Trackers whose torrents are never touched |
 
