@@ -31,10 +31,9 @@ files. Each message links to the torrent's page on its tracker.
 - **ID-only matches.** Sonarr/Radarr won't import these by themselves. The
   message says why the name doesn't match and how likely it's the right one.
 
-### Changed
-- **`queue_manager.sh` changed:** these settings are at the top of it. Paste
-  the new version into User Scripts to change them there. Without that, the
-  defaults or your yml are used.
+The settings are in `queue_manager.yml`. Your existing yml isn't touched when
+you update, so copy them over from the latest one if you want to change them.
+Until then the defaults are used.
 
 ### Fixed
 - Many reports in one run could go over Discord's size limit for a single
