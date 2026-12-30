@@ -4,30 +4,6 @@ set -e
 
 BASE="/mnt/user/appdata/scripts/natorr"
 
-# ── Checks on new downloads ──────────────────────────────────────────────────
-# These win over the same settings in queue_manager.yml.
-
-# Season packs: compare the pack's files with Sonarr's episode list.
-export QM_PACK_CHECK=true
-# Missing MORE than this many episodes: fail it, so Sonarr looks for another.
-export QM_PACK_FAIL_OVER=3
-# Missing at least this many (up to the number above): pause it and ask you.
-# 0 = never pause.
-export QM_PACK_PAUSE_FROM=1
-# A failed pack stays on Sonarr's blocklist for this many days, so a fixed
-# upload with the same name can be grabbed afterwards. 0 = until you clear it.
-export QM_PACK_RETRY_DAYS=7
-
-# Loops: a release that was imported and replaced before gets grabbed again.
-# It's paused, then finished once nothing else is downloading, never deleted.
-export QM_LOOP_CHECK=true
-# Also blocklist it, so the next search doesn't grab it again.
-export QM_LOOP_BLOCKLIST=true
-
-# Tell you when a download is only matched by its ID and needs a manual import.
-export QM_ID_MATCH_CHECK=true
-# ─────────────────────────────────────────────────────────────────────────────
-
 # To update queue_manager.py: delete it and let this fetch the latest
 # version fresh - same pattern as TRaSH-Guides' mover-tuning script and
 # mover.py. queue_manager.py's Discord update notification tells you when

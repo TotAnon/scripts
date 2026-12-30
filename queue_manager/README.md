@@ -128,8 +128,6 @@ The other settings are explained in the yml itself. The ones you're most likely 
 | `loop_blocklist` | `true` | Blocklist looping releases so they aren't grabbed again |
 | `excluded_trackers` | none | Trackers whose torrents are never touched |
 
-The checks on new downloads can also be set at the top of `queue_manager.sh`, right in the User Scripts editor. Those win over the yml.
-
 ### 4. Add it to User Scripts
 
 1. Settings → User Scripts → **Add New Script**, name it `queue_manager`.
