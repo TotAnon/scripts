@@ -53,18 +53,20 @@ import datetime
 import fcntl
 import json
 import logging
+import os
 import re
 import sys
 import time
+import unicodedata
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 import requests
 import yaml
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Config defaults
@@ -84,6 +86,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "tracker_overrides": [],  # [{name: str, min_mb: float}, ...]
         "resume_max_attempts_before_alert": 50,
         "stuck_import_minutes": 60,  # 0 disables the stuck import log
+        "pack_check": True,
+        "pack_fail_over": 3,    # fail a season pack missing more episodes than this
+        "pack_pause_from": 1,   # pause it from this many missing episodes; 0 never pauses
+        "loop_check": True,
+        "loop_blocklist": True,
+        "id_match_check": True,
     },
     "discord": {
         "webhook_url": "",
@@ -112,7 +120,26 @@ def load_config(path: Path) -> Dict[str, Any]:
         merged[key] = {**DEFAULT_CONFIG[key], **(data.get(key) or {})}
     merged["state_dir"] = data.get("state_dir", DEFAULT_CONFIG["state_dir"])
     merged["instances"] = data.get("instances", [])
+    apply_env_overrides(merged["settings"])
     return merged
+
+
+# Settings that queue_manager.sh can set, as QM_<NAME>. They win over the yml.
+ENV_SETTINGS = {"pack_check": bool, "pack_fail_over": int, "pack_pause_from": int,
+                "loop_check": bool, "loop_blocklist": bool, "id_match_check": bool}
+
+
+def apply_env_overrides(settings: Dict[str, Any]) -> None:
+    for name, kind in ENV_SETTINGS.items():
+        raw = os.environ.get(f"QM_{name.upper()}", "").strip()
+        if not raw:
+            continue
+        if kind is int and raw.isdigit():
+            settings[name] = int(raw)
+        elif kind is bool and raw.lower() in ("true", "false"):
+            settings[name] = raw.lower() == "true"
+        else:
+            print(f"Ignoring QM_{name.upper()}={raw!r}: expected {'a whole number' if kind is int else 'true or false'}.")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -125,6 +152,7 @@ STATE_FILE: Path
 LOCK_FILE: Path
 STUCK_STATE_FILE: Path
 STUCK_LOG_FILE: Path
+CHECKED_STATE_FILE: Path
 
 # Populated from config in main() before any of these are read elsewhere;
 # actual defaults live only in DEFAULT_CONFIG above, not duplicated here.
@@ -135,6 +163,7 @@ EXCLUDED_TRACKERS: List[str] = []
 TRACKER_MB_THRESHOLDS: List[Tuple[str, float]] = []
 DISCORD_WEBHOOK_URL: str = ""
 RESUME_MAX_ATTEMPTS_BEFORE_ALERT: int
+LOOP_BLOCKLIST: bool = True
 
 # Discord embed colors
 COLOR_PURGE = 0xE74C3C   # red
@@ -194,7 +223,8 @@ DISCORD_EVENTS: List[Dict[str, Any]] = []
 
 
 def record_event(kind: str, **fields) -> None:
-    """kind: 'error' | 'purge' | 'pause' | 'repause' | 'resume'.
+    """kind: 'error' | 'notice' | 'purge' | 'pause' | 'repause' | 'resume'.
+    'notice' takes title, text and color, and gets an embed of its own.
     'repause' (like 'error' and 'resume') takes a single 'text' field.
     'error' and 'resume' take a single 'text' field (a fully formatted line).
     'purge' and 'pause' take: app_name, name, score, amount_display,
@@ -323,7 +353,12 @@ def send_discord_batch(events: List[Dict[str, Any]]) -> None:
         "resume": COLOR_RESUME,
     }
 
-    embeds = []
+    embeds = [{
+        "title": e["title"],
+        "description": e["text"][:4000],
+        "color": e["color"],
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    } for e in events if e["kind"] == "notice"]
     for kind in order:
         kind_events = [e for e in events if e["kind"] == kind]
         if not kind_events:
@@ -346,8 +381,19 @@ def send_discord_batch(events: List[Dict[str, Any]]) -> None:
     if not embeds:
         return
 
-    for i in range(0, len(embeds), 10):
-        chunk = embeds[i:i + 10]
+    # Discord allows 10 embeds and 6000 characters per message, all together.
+    chunks: List[List[Dict[str, Any]]] = []
+    size = 0
+    for embed in embeds:
+        length = len(embed["title"]) + len(embed.get("description", "")) + sum(
+            len(f["name"]) + len(f["value"]) for f in embed.get("fields", []))
+        if not chunks or len(chunks[-1]) == 10 or size + length > 5900:
+            chunks.append([])
+            size = 0
+        chunks[-1].append(embed)
+        size += length
+
+    for chunk in chunks:
         try:
             res = requests.post(DISCORD_WEBHOOK_URL, json={"embeds": chunk}, timeout=10)
             if res.status_code >= 300:
@@ -467,6 +513,13 @@ class QBitProxyClient:
         except Exception as e:
             log(f"[Proxy] Error fetching full torrent list: {e}")
         return []
+
+    def get_files(self, torrent_hash: str) -> List[Dict[str, Any]]:
+        """The torrent's file list. Empty while a magnet has no metadata yet."""
+        res = self.session.get(f"{self.base_url}/api/v2/torrents/files", params={"hash": torrent_hash.lower()}, timeout=15)
+        res.raise_for_status()
+        data = res.json()
+        return data if isinstance(data, list) else []
 
     def pause_only(self, torrent_hash: str, verify_attempts: int = 3, verify_delay: float = 1.0) -> bool:
         """Pause immediately, before any progress-threshold decision is made,
@@ -1072,7 +1125,8 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
                      media_key: str, app_type: str, tracked_state: Dict[str, Any],
                      queue: List[Dict[str, Any]], safe_to_resume: bool,
                      post_import_categories: Optional[Dict[str, str]] = None,
-                     profile_rankings: Optional[Dict[int, Dict[int, int]]] = None) -> None:
+                     profile_rankings: Optional[Dict[int, Dict[int, int]]] = None,
+                     just_tracked: Optional[set] = None) -> None:
     post_import_categories = post_import_categories or {}
     log(f"[{app_label}] Found {len(queue)} items in queue.")
     if not queue and not tracked_state:
@@ -1103,7 +1157,7 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
     # same run it was just paused in, however the global check happens to
     # read at that instant (see any_active_download's docstring on why
     # that's a point-in-time signal, not a guarantee).
-    freshly_tracked_this_run: set = set()
+    freshly_tracked_this_run: set = set(just_tracked or ())
 
     # ----- Detect new supersede events (skip hashes we're already tracking/managing) -----
     # Live progress is read once per download per run, so every episode of a
@@ -1365,7 +1419,9 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
             if queue_item and queue_item.get("id") is not None:
                 arr_ok = delete_arr_queue_item(
                     base_url, api_key, queue_item["id"],
-                    remove_from_client=False, blocklist=False,
+                    remove_from_client=False,
+                    # Without this, the next search grabs a looping release again.
+                    blocklist=bool(meta.get("loop") and LOOP_BLOCKLIST),
                     skip_redownload=True, change_category=True
                 )
                 if not arr_ok:
@@ -1379,6 +1435,8 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
                 suffix = f" after {attempts} attempt(s)" if attempts > 1 else ""
                 winner_name = meta.get("winner_name")
                 winner_note = f" - was superseded by `{winner_name}`, which has now finished" if winner_name else ""
+                if meta.get("loop"):
+                    winner_note = " - was stuck in a loop, finishing it without importing"
 
                 # Don't trust Arr's changeCategory blindly - verify it, and
                 # set it directly if it didn't take (or if there was no Arr
@@ -1425,6 +1483,495 @@ def process_service(app_label: str, base_url: str, api_key: str, proxy_client: Q
 
     for thash in to_drop:
         del tracked_state[thash]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Checks on new downloads
+#
+# Each download is checked once, as soon as qBittorrent knows its files:
+#   - season packs: are all the episodes in there?
+#   - loops: was this release imported before and then replaced?
+#   - ID-only matches: will Arr need a manual import, and is it the right title?
+# ─────────────────────────────────────────────────────────────────────────────
+
+VIDEO_EXTENSIONS = (".mkv", ".mp4", ".avi", ".m4v", ".ts", ".m2ts", ".wmv", ".mpg")
+EXTRAS_PATTERN = re.compile(r"(?:^|[\W_])(?:sample|extras?|featurettes?|bonus|behind[\W_]the[\W_]scenes|deleted[\W_]scenes?|"
+                            r"interviews?|trailers?|nc(?:op|ed)\d*|menus?|specials?)(?:[\W_]|$)", re.IGNORECASE)
+# How much bigger than a normal episode a file must be to count as a double.
+DOUBLE_EPISODE_RATIO = 1.7
+# Runs to wait for Arr to write its history record before going without it.
+HISTORY_WAIT_RUNS = 5
+CHECKED_KEEP_SECONDS = 30 * 86400
+TRACKER_LINK_PARAMS = {"id", "torrentid"}
+
+
+def arr_get(base_url: str, api_key: str, path: str, **params) -> Any:
+    res = requests.get(f"{base_url.rstrip('/')}/api/v3/{path}", headers={"X-Api-Key": api_key}, params=params, timeout=20)
+    res.raise_for_status()
+    return res.json()
+
+
+def same_download(record: Dict[str, Any], h: str) -> bool:
+    return (record.get("downloadId") or "").lower() == h
+
+
+def tracker_link(grab: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The release's page on its tracker. Rebuilt from known-harmless parts so
+    a passkey in the URL can never end up in Discord."""
+    data = (grab or {}).get("data") or {}
+    for raw in (data.get("nzbInfoUrl"), data.get("guid")):
+        url = urlparse(raw or "")
+        if url.scheme not in ("http", "https") or not url.hostname or re.search(r"[0-9a-f]{24,}|/download", url.path, re.IGNORECASE):
+            continue
+        query = "&".join(f"{k}={v}" for k, v in parse_qsl(url.query) if k.lower() in TRACKER_LINK_PARAMS and v.isdigit())
+        if url.path.strip("/") and (query or not url.query):
+            port = f":{url.port}" if url.port else ""
+            return f"{url.scheme}://{url.hostname}{port}{url.path}" + (f"?{query}" if query else "")
+    return None
+
+
+def notice(app_label: str, title: str, name: str, indexer: str, link: Optional[str], lines: List[str], color: int) -> None:
+    where = f"[Open it on {indexer or 'the tracker'}]({link})" if link else f"{indexer or 'Unknown tracker'} (no link available)"
+    record_event("notice", title=title, color=color, text="\n".join([f"**{app_label}** `{name}`", *lines, where]))
+
+
+def number_ranges(numbers) -> str:
+    """[3, 4, 5, 9] -> '3-5 and 9'"""
+    runs: List[List[int]] = []
+    for n in sorted(set(numbers)):
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    parts = [str(a) if a == b else f"{a}-{b}" for a, b in runs]
+    return parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1] if parts else ""
+
+
+def describe_episodes(episodes) -> str:
+    """{(1, 3), (1, 4)} -> 'S01 episodes 3-4'"""
+    seasons: Dict[int, List[int]] = {}
+    for season, number in episodes:
+        seasons.setdefault(season, []).append(number)
+    return "; ".join(f"S{s:02d} episode{'s' if len(n) > 1 else ''} {number_ranges(n)}" for s, n in sorted(seasons.items()))
+
+
+def parse_utc(value: Optional[str]) -> Optional[datetime.datetime]:
+    try:
+        return datetime.datetime.strptime((value or "")[:19], "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def episodes_in_file(base_url: str, api_key: str, series: Dict[str, Any], filename: str) -> set:
+    """(season, episode) pairs in a file, read by Sonarr itself so shows with
+    different scene numbering come out right."""
+    for title in (filename, f"{series.get('title', '')} {filename}"):
+        parsed = arr_get(base_url, api_key, "parse", title=title)
+        if (parsed.get("series") or {}).get("id") == series.get("id") and parsed.get("episodes"):
+            return {(e["seasonNumber"], e["episodeNumber"]) for e in parsed["episodes"]}
+    m = re.search(r"S(\d{1,2})((?:[\W_]?E\d{1,3})+)", filename, re.IGNORECASE)
+    return {(int(m.group(1)), int(n)) for n in re.findall(r"E(\d{1,3})", m.group(2), re.IGNORECASE)} if m else set()
+
+
+def inspect_pack(base_url: str, api_key: str, records: List[Dict[str, Any]], grab: Optional[Dict[str, Any]],
+                 files: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Compares a season pack's files with Sonarr's episode list. Only counts
+    episodes that had aired when the pack was uploaded. None if there's
+    nothing to compare."""
+    series = records[0].get("series") or {}
+    seasons = {r.get("seasonNumber") for r in records if r.get("seasonNumber")}
+    if not series.get("id") or not seasons:
+        return None
+
+    uploaded = parse_utc(((grab or {}).get("data") or {}).get("publishedDate")) or datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+    expected = set()
+    for season in seasons:
+        for e in arr_get(base_url, api_key, "episode", seriesId=series["id"], seasonNumber=season):
+            aired = parse_utc(e.get("airDateUtc"))
+            if aired and aired < uploaded:
+                expected.add((e["seasonNumber"], e["episodeNumber"]))
+
+    found, sizes, unread = set(), {}, []
+    for f in files:
+        name = f.get("name") or ""
+        # The first folder is the pack's own name, which may say "Extras" too.
+        inner = name.split("/", 1)[-1]
+        if not name.lower().endswith(VIDEO_EXTENSIONS) or EXTRAS_PATTERN.search(inner.rsplit("/", 1)[0] if "/" in inner else ""):
+            continue
+        episodes = episodes_in_file(base_url, api_key, series, inner.rsplit("/", 1)[-1])
+        if episodes:
+            found |= episodes
+            if len(episodes) == 1:
+                sizes[next(iter(episodes))] = max(sizes.get(next(iter(episodes)), 0), f.get("size") or 0)
+        elif not EXTRAS_PATTERN.search(inner):
+            unread.append(inner)
+    if not expected or not (found or unread):
+        return None
+
+    # A missing episode next to a file about twice the normal size is
+    # probably inside that file.
+    missing = expected - found
+    doubles: Dict[Tuple[int, int], Tuple[Tuple[int, int], float]] = {}
+    if len(sizes) >= 3:
+        typical = sorted(sizes.values())[len(sizes) // 2]
+        for (season, number), size in sorted(sizes.items()):
+            if typical and size >= DOUBLE_EPISODE_RATIO * typical:
+                for neighbour in ((season, number + 1), (season, number - 1)):
+                    if neighbour in missing and neighbour not in doubles:
+                        doubles[neighbour] = ((season, number), size / typical)
+                        break
+    return {"expected": expected, "found": found & expected, "missing": missing, "doubles": doubles, "unread": unread}
+
+
+def pack_message(info: Dict[str, Any]) -> List[str]:
+    missing, doubles = info["missing"], info["doubles"]
+    lines = [f"It has {len(info['found'])} of {len(info['expected'])} episodes."]
+    for (_, number), ((season, big), ratio) in sorted(doubles.items()):
+        lines.append(f"S{season:02d} episode {big} is {ratio:.1f}x the normal size and may also contain episode {number}.")
+    absent = missing - set(doubles)
+    if absent:
+        lines.append(f"**Report for missing {describe_episodes(absent)}.**")
+        last_found = max(info["found"], default=(0, 0))
+        if len(absent) >= 5 and min(absent) > last_found:
+            lines.append(f"Everything after S{last_found[0]:02d}E{last_found[1]:02d} is missing, so the streaming service may split this "
+                         f"season differently than Sonarr does. Worth checking before you report it.")
+    return lines
+
+
+def release_key(title: Optional[str]) -> str:
+    return re.sub(r"[\W_]+", ".", (title or "").lower()).strip(".")
+
+
+def import_rank(record: Dict[str, Any], positions: Dict[int, int]) -> Tuple[int, int]:
+    quality = ((record.get("quality") or {}).get("quality") or {}).get("id")
+    return positions.get(quality, -1), record.get("customFormatScore") or 0
+
+
+def find_loop(records: List[Dict[str, Any]], grab: Dict[str, Any], history: List[Dict[str, Any]], media_key: str,
+              positions: Dict[int, int]) -> Optional[Dict[str, Any]]:
+    """A release that was imported before, isn't better than the file that's
+    there now, and got grabbed again anyway. That happens when the tracker's
+    title scores higher than the file does. A release that really is better
+    than the current file isn't a loop, even if it was here before: it's the
+    way out of one. For a pack, it has to be true of every episode."""
+    h = download_hash(records[0])
+    # The movie inside a queue record has no hasFile, only the file's ID.
+    has_file = {r.get(media_key): bool(r.get("episodeHasFile") if media_key == "episodeId" else (r.get("movie") or {}).get("movieFileId"))
+                for r in records}
+    earlier = [e for e in history if e.get("date", "") < grab["date"]]
+    same_title = {(e.get("downloadId") or "").lower() for e in earlier
+                  if e.get("eventType") == "grabbed" and release_key(e.get("sourceTitle")) == release_key(grab.get("sourceTitle"))}
+    result = None
+    for target, present in has_file.items():
+        imports = sorted((e for e in earlier if e.get("eventType") == "downloadFolderImported" and e.get(media_key) == target),
+                         key=lambda e: e["date"])
+        before = [e for e in imports if same_download(e, h) or (e.get("downloadId") or "").lower() in same_title - {""}]
+        if not present or not before:
+            return None
+        current = import_rank(imports[-1], positions)
+        # If the title doesn't score higher either, Arr grabbed it for some
+        # other reason, like the file having been deleted.
+        if import_rank(before[-1], positions) > current or import_rank(grab, positions) <= current:
+            return None
+        result = result or {"file": before[-1], "current": imports[-1], "times": len(before)}
+    return result
+
+
+def formats_not_in_names(base_url: str, api_key: str) -> set:
+    """Custom formats that only depend on things a file name can't show, like
+    the tracker's internal flag or the release being a season pack. A file
+    loses those once it's imported, which is nobody's mistake."""
+    return {f["name"] for f in arr_get(base_url, api_key, "customformat") if f.get("specifications") and all(
+        s.get("implementation") in ("IndexerFlagSpecification", "ReleaseTypeSpecification") for s in f["specifications"])}
+
+
+def loop_message(grab: Dict[str, Any], loop: Dict[str, Any], nobodys_fault: set) -> List[str]:
+    file, current = loop["file"], loop["current"]
+    names = lambda r: {f["name"] for f in r.get("customFormats") or []}
+    only_title, only_file = sorted(names(grab) - names(file)), sorted(names(file) - names(grab))
+    title_score, file_score = grab.get("customFormatScore") or 0, file.get("customFormatScore") or 0
+    times = "once" if loop["times"] == 1 else f"{loop['times']} times"
+    lines = [f"This release was already imported {times} before."]
+    if current is file or same_download(current, (file.get("downloadId") or "").lower()):
+        lines.append("It's the file you have now.")
+    else:
+        lines.append(f"It was replaced by `{current.get('sourceTitle')}` (score {current.get('customFormatScore') or 0}).")
+    title_quality, file_quality = (((r.get("quality") or {}).get("quality") or {}).get("name") for r in (grab, file))
+    if title_quality != file_quality:
+        lines.append(f"**Why it loops:** the tracker's title says {title_quality}, but the file is {file_quality}.")
+    else:
+        lines.append(f"**Why it loops:** the tracker's title scores {title_score}, but the file itself scores {file_score}.")
+    if only_title:
+        lines.append(f"Only the title matches: {', '.join(only_title)}")
+    if only_file:
+        lines.append(f"Only the file name matches: {', '.join(only_file)}")
+    if title_quality == file_quality and set(only_title) | set(only_file) <= nobodys_fault | {"Season Pack"}:
+        lines.append("**Nothing to report:** the difference comes from how scoring works, not from the tracker.")
+    else:
+        lines.append(f"**Probably report:** the title and the file name don't agree. The file is named `{file.get('sourceTitle')}`.")
+    return lines
+
+
+def plain_title(title: Optional[str]) -> str:
+    text = unicodedata.normalize("NFKD", (title or "").lower().replace("&", " and "))
+    text = "".join(c for c in text if not unicodedata.combining(c)).replace("'", "").replace("’", "")
+    return " ".join(w for w in re.sub(r"[\W_]+", " ", text).split() if w not in ("the", "a", "an"))
+
+
+def judge_id_match(media: Dict[str, Any], parsed: Dict[str, Any], lookup, id_key: str) -> Tuple[str, str]:
+    """(likelihood, reason) that a release matched only by its ID really is
+    this movie/series. lookup(title) returns search results for a title."""
+    info = parsed.get("parsedMovieInfo") or parsed.get("parsedEpisodeInfo") or {}
+    series_info = info.get("seriesTitleInfo") or {}
+    title = info.get("primaryMovieTitle") or info.get("movieTitle") or series_info.get("titleWithoutYear") or info.get("seriesTitle")
+    year = info.get("year") or series_info.get("year") or 0
+    if not title:
+        return "Can't tell", "the file name couldn't be read at all"
+
+    named = f"'{title}'" + (f" ({year})" if year else "")
+    own_year = media.get("year") or 0
+    other = parsed.get("movie") or parsed.get("series")
+    if other and other.get("id") != media.get("id"):
+        return "Unlikely", f"the file is named {named}, which matches something else in your library: '{other.get('title')}' ({other.get('year')})"
+
+    main = {plain_title(media.get("title")), plain_title(media.get("originalTitle"))} - {""}
+    alternates = {plain_title(t.get("title")) for t in media.get("alternateTitles") or []} - {""}
+    # "Burichi a.k.a. Bleach": either name will do.
+    candidates = [plain_title(title)] + [plain_title(t) for t in re.split(r"\ba[\W_]*k[\W_]*a\b", title, flags=re.IGNORECASE)]
+    ours = next((c for c in candidates if c in main | alternates), candidates[0])
+    years = {y for y in (own_year, media.get("secondaryYear")) if y}
+    gap = min((abs(year - y) for y in years), default=0) if year else 0
+    if ours in main | alternates:
+        kind = "the title" if ours in main else "an alternate title"
+        if gap == 0:
+            return "Very likely", f"the file name {named} matches {kind}" + ("" if year else ", but it has no year")
+        if gap == 1:
+            return "Very likely", f"the file name {named} matches {kind}, but the year is one off ({own_year}). That's common with festival releases"
+        return "Unsure", f"the file name {named} matches {kind}, but the year is {gap} off ({own_year}). It could be a remake or another version"
+
+    try:
+        results = lookup(f"{title} {year}" if year else title)
+    except Exception:
+        results = []
+    for r in results:
+        if plain_title(r.get("title")) == ours and r.get(id_key) != media.get(id_key) and (not year or abs((r.get("year") or 0) - year) <= 1):
+            return "Unlikely", f"the file is named {named}, and a different one with exactly that name exists: '{r.get('title')}' ({r.get('year')})"
+    if gap > 1:
+        return "Unlikely", f"the file is named {named}, so neither the title nor the year ({own_year}) matches"
+    words = set(ours.split())
+    if any(m and (ours.startswith(m + " ") or m.startswith(ours + " ")) for m in main | alternates):
+        return "Likely", f"the file name {named} is a longer or shorter version of the title, for example with a subtitle"
+    if results and results[0].get(id_key) == media.get(id_key):
+        return "Likely", f"the file name {named} isn't a known title, but searching for it finds this one first"
+    if any(len(words & set(m.split())) >= 0.6 * len(words | set(m.split())) for m in main):
+        return "Likely", f"the file name {named} is close to the title"
+    return "Unsure", f"the file name {named} doesn't match the title or any alternate title. It could be a translation, or the wrong ID on the tracker"
+
+
+def fail_pack(app_label: str, base_url: str, api_key: str, proxy_client: "QBitProxyClient", records: List[Dict[str, Any]],
+              finished: bool) -> Optional[str]:
+    """Blocklists the pack and lets Sonarr look for another. The torrent is
+    only deleted below the same threshold that applies to superseded
+    downloads, so this can't cause a hit and run. Returns what happened to
+    the torrent, or None to try again next run."""
+    h, record = download_hash(records[0]), records[0]
+    delete, amount = False, "finished"
+    if not finished:
+        paused = attempt_pause_and_read_progress(proxy_client, h)
+        if paused is None:
+            return None
+        _, delete, amount = decide_purge(get_tracker_min_mb(record.get("indexer") or "", TRACKER_MB_THRESHOLDS), paused[2], paused[0])
+    ok = delete_arr_queue_item(base_url, api_key, record.get("id"), remove_from_client=delete, blocklist=True,
+                               change_category=not delete)
+    resumed = finished or delete or proxy_client.resume(h) == "resumed"
+    if not ok:
+        return None
+    if not resumed:
+        return f"it's at {amount}, too far to delete, but **it couldn't be resumed: start it in qBittorrent** so it finishes and seeds"
+    return f"torrent deleted at {amount}" if delete else "left seeding" if finished else f"left to finish and seed, it was already at {amount}"
+
+
+def check_new_downloads(app_label: str, app_type: str, base_url: str, api_key: str, proxy_client: "QBitProxyClient",
+                        queue: List[Dict[str, Any]], tracked_state: Dict[str, Any], checked: Dict[str, Any],
+                        settings: Dict[str, Any], profile_rankings: Optional[Dict[int, Dict[int, int]]], now: float) -> Tuple[set, set]:
+    """Returns (hashes failed, tracked_state keys added)."""
+    sonarr = app_type == "Sonarr"
+    media_key = "episodeId" if sonarr else "movieId"
+    downloads: Dict[str, List[Dict[str, Any]]] = {}
+    for item in queue:
+        if download_hash(item) and item.get(media_key) and item.get("protocol", "torrent") == "torrent":
+            downloads.setdefault(download_hash(item), []).append(item)
+
+    failed, added = set(), set()
+    for h, records in downloads.items():
+        key = f"{app_label}:{h}"
+        entry = checked.setdefault(key, {})
+        entry["seen"] = now
+        if entry.get("done") or key in tracked_state:
+            continue
+        try:
+            outcome = check_download(app_label, base_url, api_key, proxy_client, records, sonarr, entry, checked,
+                                     tracked_state, settings, profile_rankings)
+        except Exception as e:
+            log(f"[{app_label}] Couldn't check '{records[0].get('title', h)}' yet, will retry: {type(e).__name__}")
+            continue
+        if outcome == "failed":
+            failed.add(h)
+        elif outcome == "tracked":
+            added.add(key)
+        entry["done"] = outcome != "retry"
+
+    for key in [k for k, v in checked.items() if now - v.get("seen", 0) > CHECKED_KEEP_SECONDS]:
+        del checked[key]
+    return failed, added
+
+
+def check_download(app_label: str, base_url: str, api_key: str, proxy_client: "QBitProxyClient", records: List[Dict[str, Any]],
+                   sonarr: bool, entry: Dict[str, Any], checked: Dict[str, Any], tracked_state: Dict[str, Any], settings: Dict[str, Any],
+                   profile_rankings: Optional[Dict[int, Dict[int, int]]]) -> str:
+    """Returns 'ok', 'retry', 'failed' or 'tracked'."""
+    first = records[0]
+    h, name = download_hash(first), first.get("title") or download_hash(first)
+    media_key, media = ("episodeId", first.get("series") or {}) if sonarr else ("movieId", first.get("movie") or {})
+    raw_indexer = first.get("indexer") or ""
+    indexer = clean_indexer_label(raw_indexer)
+
+    live = proxy_client.get_live_torrent(h)
+    if not live or "progress" not in live:
+        return "retry"
+    finished = normalize_progress(live["progress"]) >= FINISHED_PROGRESS
+
+    if sonarr:
+        seasons = {r.get("seasonNumber") for r in records}
+        history = [e for s in seasons for e in arr_get(base_url, api_key, "history/series", seriesId=first["seriesId"], seasonNumber=s)]
+    else:
+        history = arr_get(base_url, api_key, "history/movie", movieId=first["movieId"])
+    grab = max((e for e in history if e.get("eventType") == "grabbed" and same_download(e, h)), key=lambda e: e.get("date", ""), default=None)
+    if grab is None:
+        entry["waited"] = entry.get("waited", 0) + 1
+        if entry["waited"] < HISTORY_WAIT_RUNS:
+            return "retry"
+    data = (grab or {}).get("data") or {}
+    link = tracker_link(grab)
+    picked_by_hand = data.get("releaseSource") == "InteractiveSearch"
+
+    if settings["id_match_check"] and not entry.get("id_checked") and not picked_by_hand \
+            and data.get("seriesMatchType" if sonarr else "movieMatchType") == "Id":
+        parsed = arr_get(base_url, api_key, "parse", title=name)
+        if ((parsed.get("series") if sonarr else parsed.get("movie")) or {}).get("id") != media.get("id"):
+            # The queue's copy leaves out details like alternate titles.
+            media = arr_get(base_url, api_key, f"{'series' if sonarr else 'movie'}/{media['id']}")
+            chance, reason = judge_id_match(media, parsed, lambda t: arr_get(base_url, api_key, f"{'series' if sonarr else 'movie'}/lookup", term=t),
+                                            "tvdbId" if sonarr else "tmdbId")
+            app = "Sonarr" if sonarr else "Radarr"
+            # Every episode of a show tends to have the same problem.
+            told = checked.setdefault(f"{app_label}:id:{media.get('id')}:{reason}", {})
+            told["seen"] = time.time()
+            log(f"[{app_label}] '{name}' is only matched to '{media.get('title')}' by ID. Right one: {chance.lower()} - {reason}.")
+            lines = [f"The tracker's ID says it's **{media.get('title')} ({media.get('year')})**, but {app} can't match the file name.",
+                     f"**The right one? {chance}:** {reason}.", f"It keeps downloading, but you'll have to import it by hand in {app}."]
+            if chance == "Unlikely":
+                lines.append("**Probably report:** wrong ID on the torrent.")
+            if not told.get("done"):
+                if sonarr:
+                    lines.append("You won't be told again for other episodes with the same problem.")
+                notice(app_label, "🔎 Only matched by ID", name, indexer, link, lines, COLOR_ERROR if chance == "Unlikely" else COLOR_PAUSE)
+            told["done"] = True
+        entry["id_checked"] = True
+
+    if any(tracker_matches(t, raw_indexer) for t in EXCLUDED_TRACKERS):
+        return "ok"
+
+    # Loops before packs: a looping pack was complete enough to import before.
+    if settings["loop_check"] and grab is not None and not picked_by_hand:
+        positions = (profile_rankings or {}).get(queue_item_profile_id(first), {})
+        loop = find_loop(records, grab, history, media_key, positions)
+        if loop:
+            if not finished and attempt_pause_and_read_progress(proxy_client, h) is None:
+                return "retry"
+            if not finished:
+                proxy_client.tag_and_deprioritize(h)
+            state = make_tracked_entry(h, name, first.get(media_key), app_label, "paused", loop["current"].get("sourceTitle"),
+                                       loop["current"].get("customFormatScore"), first.get("customFormatScore"), "", indexer,
+                                       get_tracker_min_mb(raw_indexer, TRACKER_MB_THRESHOLDS), None, first.get("downloadClient"))
+            state["loop"] = True
+            state["never_paused"] = finished
+            tracked_state[f"{app_label}:{h}"] = state
+            lines = loop_message(grab, loop, formats_not_in_names(base_url, api_key))
+            lines.append("It already finished, so it keeps seeding and is cleared from the queue." if finished else
+                         "Paused for now. It finishes once nothing else is downloading, without being imported.")
+            log(f"[{app_label}] Loop: '{name}' " + " ".join(lines).replace("**", "").replace("`", "'"))
+            notice(app_label, "🔁 Stuck in a loop", name, indexer, link, lines, COLOR_PAUSE)
+            return "tracked"
+
+    if not (sonarr and settings["pack_check"]):
+        return "ok"
+    release_type = str(data.get("releaseType") or "").lower()
+    if release_type and release_type != "seasonpack":
+        return "ok"
+    if not release_type and not (arr_get(base_url, api_key, "parse", title=name).get("parsedEpisodeInfo") or {}).get("fullSeason"):
+        return "ok"
+    files = proxy_client.get_files(h)
+    if not files:
+        return "retry"  # a magnet link that hasn't fetched its metadata yet
+    info = inspect_pack(base_url, api_key, records, grab, files)
+    if info is None or not info["missing"]:
+        log(f"[{app_label}] Pack check: '{name}' " + ("couldn't be compared." if info is None else f"has all {len(info['expected'])} episodes."))
+        return "ok"
+
+    missing, absent = info["missing"], info["missing"] - set(info["doubles"])
+    lines = pack_message(info)
+    summary = f"[{app_label}] Pack check: '{name}' has {len(info['found'])} of {len(info['expected'])} episodes, missing {describe_episodes(missing)}."
+    if info["unread"]:
+        log(f"{summary} {len(info['unread'])} file name(s) couldn't be read, so it's left alone.")
+        notice(app_label, "❔ Pack may be missing episodes", name, indexer, link,
+               [lines[0], f"I couldn't read {len(info['unread'])} file name(s), like `{info['unread'][0]}`, so I left it alone. "
+                          f"Not found: {describe_episodes(missing)}."], COLOR_PAUSE)
+        return "ok"
+
+    if len(absent) > int(settings["pack_fail_over"]):
+        # Finished before it could be checked: let Sonarr import what's there
+        # first, and fail it once Sonarr has given up on the rest.
+        if finished and first.get("trackedDownloadState") not in ("importBlocked", "importFailed"):
+            return "retry"
+        result = fail_pack(app_label, base_url, api_key, proxy_client, records, finished)
+        if result is None:
+            log(f"{summary} Failing it didn't work yet, will retry.")
+            return "retry"
+        log(f"{summary} Failed and blocklisted; {result}.")
+        notice(app_label, "❌ Incomplete season pack failed", name, indexer, link,
+               [*lines, f"Blocklisted, so Sonarr looks for another one. {result[0].upper()}{result[1:]}."], COLOR_PURGE)
+        return "failed"
+
+    if len(missing) >= int(settings["pack_pause_from"]) > 0:
+        if finished:
+            log(f"{summary} It already finished, so it's left alone.")
+            lines.append("It finished before I could pause it, so I left it alone.")
+        else:
+            if not proxy_client.pause_only(h):
+                return "retry"
+            log(f"{summary} Paused.")
+            lines.append("Paused. Resume it in qBittorrent if you want it anyway, or remove it in Sonarr.")
+        notice(app_label, "⏸️ Incomplete season pack" + ("" if finished else " paused"), name, indexer, link, lines, COLOR_PAUSE)
+    else:
+        log(f"{summary} Below the pause threshold, left alone.")
+    return "ok"
+
+
+def load_checked_state() -> Dict[str, Any]:
+    try:
+        return json.loads(CHECKED_STATE_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        log(f"Couldn't read {CHECKED_STATE_FILE.name}, starting it over: {e}")
+        return {}
+
+
+def save_checked_state(checked: Dict[str, Any]) -> None:
+    tmp = CHECKED_STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(checked, indent=2))
+    tmp.replace(CHECKED_STATE_FILE)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1701,9 +2248,9 @@ def check_for_updates(update_cfg: Dict[str, Any], notify_state_path: Path) -> No
 # ─────────────────────────────────────────────────────────────────────────────
 
 def main() -> None:
-    global SCRIPT_DIR, LOG_FILE, STATE_FILE, LOCK_FILE, STUCK_STATE_FILE, STUCK_LOG_FILE
+    global SCRIPT_DIR, LOG_FILE, STATE_FILE, LOCK_FILE, STUCK_STATE_FILE, STUCK_LOG_FILE, CHECKED_STATE_FILE
     global PAUSE_TAG, PURGE_PROGRESS_THRESHOLD, ENABLE_PURGE
-    global EXCLUDED_TRACKERS, TRACKER_MB_THRESHOLDS, DISCORD_WEBHOOK_URL, RESUME_MAX_ATTEMPTS_BEFORE_ALERT
+    global EXCLUDED_TRACKERS, TRACKER_MB_THRESHOLDS, DISCORD_WEBHOOK_URL, RESUME_MAX_ATTEMPTS_BEFORE_ALERT, LOOP_BLOCKLIST
 
     parser = argparse.ArgumentParser(description="Arr + qui queue watcher")
     parser.add_argument(
@@ -1724,6 +2271,7 @@ def main() -> None:
     LOCK_FILE = SCRIPT_DIR / "watcher.lock"
     STUCK_STATE_FILE = SCRIPT_DIR / "stuck_imports.json"
     STUCK_LOG_FILE = SCRIPT_DIR / "stuck_imports.log"
+    CHECKED_STATE_FILE = SCRIPT_DIR / "checked_downloads.json"
 
     # DISCORD_WEBHOOK_URL is needed by check_for_updates() (for the update
     # notification), so it's pulled out ahead of the rest of the settings.
@@ -1761,6 +2309,7 @@ def main() -> None:
         if t.get("name", "").strip()
     ]
     RESUME_MAX_ATTEMPTS_BEFORE_ALERT = int(settings["resume_max_attempts_before_alert"])
+    LOOP_BLOCKLIST = bool(settings["loop_blocklist"])
 
     qui_url = (config.get("qui") or {}).get("url", "").strip()
     if not qui_url:
@@ -1827,6 +2376,7 @@ def main() -> None:
     managed_hashes = {meta.get("hash") for meta in tracked_state.values() if meta.get("hash")}
     safe_to_resume = not any_active_download(list(proxy_clients.values()), managed_hashes)
 
+    checked = load_checked_state()
     for inst in valid_instances:
         label = inst["label"]
         media_key = "episodeId" if inst["type"] == "Sonarr" else "movieId"
@@ -1835,9 +2385,19 @@ def main() -> None:
         profile_rankings = get_quality_profile_rankings(inst["base_url"], inst["api_key"])
         if profile_rankings is None:
             log(f"[{label}] Quality profiles unavailable this run - quality will count as equal and CF score will decide.")
+        # Before ranking, so a pack that gets failed can't win against anything.
+        just_tracked: set = set()
+        if settings["pack_check"] or settings["loop_check"] or settings["id_match_check"]:
+            try:
+                failed, just_tracked = check_new_downloads(label, inst["type"], inst["base_url"], inst["api_key"], proxy_clients[label],
+                                                           instance_queues[label], tracked_state, checked, settings, profile_rankings, time.time())
+                instance_queues[label] = [i for i in instance_queues[label] if download_hash(i) not in failed]
+                save_checked_state(checked)
+            except Exception as e:
+                log(f"[{label}] Checking new downloads failed: {type(e).__name__}: {e}")
         process_service(label, inst["base_url"], inst["api_key"], proxy_clients[label], media_key, inst["type"],
                          tracked_state, instance_queues[label], safe_to_resume, post_import_categories,
-                         profile_rankings)
+                         profile_rankings, just_tracked)
 
     save_tracked_state(tracked_state)
 

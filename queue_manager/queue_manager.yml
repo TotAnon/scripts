@@ -79,6 +79,15 @@ settings:
   # and nothing is sent to Discord. 0 turns it off.
   stuck_import_minutes: 60
 
+  # Checks on new downloads. queue_manager.sh sets these too, and wins.
+  # See "Checks on new downloads" in the README.
+  pack_check: true        # compare season packs with Sonarr's episode list
+  pack_fail_over: 3       # missing more episodes than this: fail the pack
+  pack_pause_from: 1      # missing at least this many: pause it (0 = never)
+  loop_check: true        # pause releases that keep getting grabbed again
+  loop_blocklist: true    # and blocklist them, so it stops
+  id_match_check: true    # tell you when a manual import will be needed
+
 # ── Discord ───────────────────────────────────────────────────────────────
 discord:
   webhook_url: ""   # leave blank to disable

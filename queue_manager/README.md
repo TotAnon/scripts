@@ -39,6 +39,24 @@ Downloads Sonarr/Radarr can't match to an episode or movie are never ranked, so 
 
 The pause always happens *before* progress is measured, so the number the decision is based on can't keep climbing.
 
+## Checks on new downloads
+
+Every new download is checked once, as soon as qBittorrent knows its files:
+
+| Found | Action |
+|---|---|
+| Season pack missing more than `pack_fail_over` episodes | ❌ **Failed** and blocklisted, so Sonarr looks for another. The torrent is deleted only if it would also have been purged as a loser (see above); otherwise it finishes and seeds |
+| Season pack missing at least `pack_pause_from` | ⏸️ **Paused** until you resume it in qBittorrent or remove it in Sonarr |
+| A release that was imported before, isn't better than the current file, and got grabbed again because its title scores higher than the file | 🔁 **Loop**: paused, finished once nothing else is downloading, never imported or deleted. Blocklisted unless `loop_blocklist` is off |
+| Sonarr/Radarr only matched it by its ID, so it'll need a manual import | 🔎 Keeps downloading. You're told why the name doesn't match and how likely it's the right one |
+
+- Only episodes that had aired when the pack was uploaded count as missing.
+- If a file is about twice the normal size, the missing episode next to it is probably inside it. That's reported, and never counts toward failing.
+- If a pack has video files whose names can't be read, it's left alone and you're told.
+- Packs that finish before they can be checked are never paused. If they're missing too many, they're failed once Sonarr has imported what it can, and keep seeding.
+- Releases you pick yourself with an interactive search are never treated as a loop or reported as ID-only. Packs are still checked.
+- Trackers in `excluded_trackers` only get the ID-only message.
+
 ## Discord reports
 
 | Report | When |
@@ -46,6 +64,7 @@ The pause always happens *before* progress is measured, so the number the decisi
 | 🗑️ **Purged** / ⏸️ **Paused** | When a loser is handled. Winner and loser in separate boxes, grouped per show/season or movie, with CF score, tracker, and progress for both |
 | ▶️ **Resumed** | When a paused loser is resumed, including the category it moved to |
 | ⏸️ **Re-paused** | When a resumed loser is paused again because something else started downloading |
+| ❌ ⏸️ 🔁 🔎 **New download checks** | An incomplete pack, a loop or an ID-only match, with what to report and a link to the torrent's page |
 | ⚠️ **Errors** | Failed removals, a paused torrent that vanished from qBittorrent, qBittorrent unreachable for a long stretch, a category that won't stick |
 | 🔔 **Update available** | Once per new version on GitHub, with the changelog and how to update |
 
@@ -101,7 +120,13 @@ The other settings are explained in the yml itself. The ones you're most likely 
 | `enable_purge` | `true` | `false` = never delete anything, always pause |
 | `tracker_overrides` | none | Per-tracker minimum in MB instead of a percentage (for trackers that require a fixed amount downloaded) |
 | `stuck_import_minutes` | `60` | How long a finished download can go un-imported before it's logged. `0` turns it off |
+| `pack_check`, `loop_check`, `id_match_check` | `true` | The checks on new downloads |
+| `pack_fail_over` | `3` | A season pack missing more episodes than this is failed |
+| `pack_pause_from` | `1` | A season pack missing at least this many is paused. `0` = never |
+| `loop_blocklist` | `true` | Blocklist looping releases so they aren't grabbed again |
 | `excluded_trackers` | none | Trackers whose torrents are never touched |
+
+The checks on new downloads can also be set at the top of `queue_manager.sh`, right in the User Scripts editor. Those win over the yml.
 
 ### 4. Add it to User Scripts
 
@@ -126,6 +151,7 @@ If the changelog says `queue_manager.sh` itself changed, paste the new version i
 
 - **Log:** `arr_qui_watcher.log` in your `state_dir` (rotated at 10 MB, 5 backups). Every decision is logged with the qualities, CF scores, progress, and which factor decided it.
 - **Stuck imports:** `stuck_imports.log` in `state_dir` lists finished downloads that weren't imported within `stuck_import_minutes`, the reason Sonarr/Radarr gave, and how each one ended. It's only a log; nothing is changed or sent to Discord.
+- **Checked downloads:** `checked_downloads.json` in `state_dir` remembers which downloads were already checked, so resuming a paused pack doesn't pause it again.
 - **State:** `paused_superseded.json` in `state_dir` holds the torrents currently being tracked. Delete it to make the script forget everything it's paused (they stay paused in qBittorrent until you resume them).
 - **A paused torrent never resumes:** it waits until nothing on any of your qBittorrent clients is actively downloading (other losers the script is finishing don't count). If you always have something downloading (e.g. autobrr racing), it'll keep waiting.
 - **A loser keeps pausing and resuming:** that's expected when downloads come and go. It pauses whenever something else is downloading and picks up where it left off once things are quiet.
